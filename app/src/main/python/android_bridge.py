@@ -309,3 +309,104 @@ def status_json(base_dir):
         "tokens_out": grserver.State.tokens_out,
         "logs": ultimos_logs,
     })
+
+
+# ---------------------------------------------------------------- extras
+# Funcoes novas: validar keys, farmar com proxy e presets de provider.
+def validar_json(base_dir, keys_json, base=""):
+    """Valida uma lista de keys (JSON array) e devolve veredito em JSON."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import validar
+    try:
+        data = json.loads(keys_json)
+    except Exception:
+        return json.dumps({"ok": False, "erro": "json invalido"})
+    keys = []
+    itens = data.get("keys") if isinstance(data, dict) else data
+    for it in itens or []:
+        if isinstance(it, str):
+            keys.append(it)
+        elif isinstance(it, dict) and isinstance(it.get("key"), str):
+            keys.append(it["key"])
+    try:
+        import proxies
+        pool = proxies.alive()
+    except Exception:
+        pool = []
+    r = validar.validar_lote(keys, base=base or None, proxies=pool, workers=6)
+    log("Validadas %d keys: %d ok, %d mortas, %d transient"
+        % (r["total"], len(r["ok"]), len(r["mortas"]), len(r["transient"])))
+    return json.dumps({"ok": True, "total": r["total"], "boas": r["ok"],
+                       "mortas": r["mortas"], "transient": r["transient"],
+                       "detalhe": r["resultados"]})
+
+
+def farmar_com_proxy_json(base_dir, quantos=1):
+    """Farm usando pool de proxy vivo e salva cada key na hora."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import farmer
+    keys_path = os.path.join(_BASE_DIR, "dados", "keys.json")
+    store = farmer.KeyStore(keys_path)
+    bons, erros = farmer.harvest_com_proxies(
+        int(quantos), on_key=lambda rec: store.add(rec))
+    total = _recarregar_keys()
+    log("Farm com proxy: %d ok, %d falhas (total %d)"
+        % (len(bons), len(erros), total))
+    return json.dumps({"ok": True, "criadas": len(bons),
+                       "falhas": len(erros), "total": total,
+                       "erros": erros[:10]})
+
+
+def presets_json(base_dir=""):
+    """Lista os presets de gateway para a tela de configuracoes."""
+    import providers_extra
+    return json.dumps({"presets": providers_extra.presets()})
+
+
+def validar_salvas_json(base_dir):
+    """Valida as keys salvas em dados/keys.json e devolve o resumo."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import validar
+    keys = []
+    try:
+        with open(os.path.join(_BASE_DIR, "dados", "keys.json"),
+                  encoding="utf-8") as f:
+            data = json.load(f)
+        itens = data.get("keys") if isinstance(data, dict) else data
+        for it in itens or []:
+            if isinstance(it, str):
+                keys.append(it)
+            elif isinstance(it, dict) and isinstance(it.get("key"), str):
+                keys.append(it["key"])
+    except Exception:
+        pass
+    try:
+        import proxies
+        pool = proxies.alive()
+    except Exception:
+        pool = []
+    r = validar.validar_lote(keys, proxies=pool, workers=6)
+    log("Validacao: %d keys, %d ok, %d mortas, %d transient"
+        % (r["total"], len(r["ok"]), len(r["mortas"]), len(r["transient"])))
+    return json.dumps({"ok": True, "total": r["total"], "boas": r["ok"],
+                       "mortas": r["mortas"], "transient": r["transient"]})
+
+
+def adicionar_preset_json(base_dir, nome):
+    """Cria um custom provider a partir de um preset (keys depois)."""
+    import providers_extra
+    import custom_provider
+    p = providers_extra.por_nome(nome)
+    if not p:
+        return json.dumps({"ok": False, "erro": "preset desconhecido"})
+    try:
+        reg = custom_provider.adicionar(
+            p["nome"], p["base"], keys=[], titulo=p["titulo"],
+            modelo="", modo="free")
+        return json.dumps({"ok": True, "nome": "custom:" + reg["nome"],
+                           "titulo": reg["titulo"]})
+    except Exception as exc:
+        return json.dumps({"ok": False, "erro": str(exc)[:120]})

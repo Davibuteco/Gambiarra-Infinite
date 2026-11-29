@@ -618,3 +618,23 @@ if __name__ == "__main__":
     for proxy, ms in result:
         print("%-22s %5.0f ms" % (proxy, ms * 1000))
     print("%d proxies bons em %.1fs" % (len(result), time.time() - started))
+
+
+# --------------------------------------------------------------------------
+# API nova usada pelo farmer/validador. Construida sobre o que ja existe
+# (prontas/vivos/refresh) para nao quebrar a tela antiga.
+# --------------------------------------------------------------------------
+def alive(limite=50):
+    """Proxies validados ao vivo, prontos para o farm consumir."""
+    try:
+        return prontas(target=max(6, min(limite, 60)))
+    except Exception:
+        return []
+
+
+def sortear(n=5, forcar=False):
+    """N proxies vivos aleatorios (um por conta do farm)."""
+    lista = alive()
+    if not lista:
+        return []
+    return random.sample(lista, min(n, len(lista)))

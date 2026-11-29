@@ -59,55 +59,55 @@ def rand_password():
     return "G" + body + "9"
 
 def _proxy_handler(proxy):
-    """Monta o handler com o esquema certo.
-
-    Aceita "ip:porta" (assume http), "http://ip:porta",
-    "socks5://ip:porta" e "http://usuario:senha@host:porta" (proxy
-    premium). O ProxyHandler do urllib NAO resolve socks sozinho, entao
-    tentamos PySocks quando o esquema for socks.
-    """
+    """Handler de proxy para urllib. SOCKS o urllib NAO fala: devolve um
+    marcador "SOCKS:<url>" e o Account roteia por requests (que usa PySocks
+    de verdade) em vez de fingir que o proxy morreu."""
     if not proxy:
         return None
     p = proxy.strip()
     if "://" not in p:
         p = "http://" + p
     esquema = p.split("://", 1)[0].lower()
-    par = {"http": p, "https": p}
     if esquema in ("socks4", "socks5", "socks5h"):
-        try:
-            import socks  # PySocks
-            import socket as _socket
-            resto = p.split("://", 1)[1]
-            cred, _, hostport = resto.rpartition("@")
-            host, _, porta = hostport.partition(":")
-            user, _, senha = cred.partition(":")
-            tipo = socks.SOCKS4 if esquema == "socks4" else socks.SOCKS5
-            # instala o handler global do urllib para socks
-            return urllib.request.ProxyHandler(
-                {"http": "%s://%s" % (esquema, hostport),
-                 "https": "%s://%s" % (esquema, hostport)})
-        except Exception:
-            # sem PySocks: cai para http e deixa falhar de forma limpa
-            return urllib.request.ProxyHandler(par)
-    return urllib.request.ProxyHandler(par)
+        return "SOCKS:" + p
+    return urllib.request.ProxyHandler({"http": p, "https": p})
+
+
+def _socks_session(url):
+    """Sessao requests com SOCKS. Devolve None se requests nao existir."""
+    try:
+        import requests
+        s = requests.Session()
+        s.proxies = {"http": url, "https": url}
+        return s
+    except Exception:
+        return None
 
 
 class Account:
     __slots__ = ("username", "password", "email", "jar", "opener", "token_id",
-                 "proxy")
+                 "proxy", "session")
 
     def __init__(self, username, password, email, proxy=None):
         self.username = username
         self.password = password
         self.email = email
         self.proxy = proxy
+        self.session = None
         self.jar = http.cookiejar.CookieJar()
         handlers = [urllib.request.HTTPCookieProcessor(self.jar)]
+        ph = None
         try:
             ph = _proxy_handler(proxy)
         except Exception:
             ph = None
-        if ph is not None:
+        if isinstance(ph, str) and ph.startswith("SOCKS:"):
+            # SOCKS vai por requests (PySocks real), nao pelo urllib
+            self.session = _socks_session(ph[6:])
+            if self.session is None:
+                # sem requests: melhor seguir direto do que falhar "proxy morto"
+                pass
+        elif ph is not None:
             handlers.append(ph)
         self.opener = urllib.request.build_opener(*handlers)
         self.token_id = None
@@ -119,6 +119,16 @@ class FarmError(Exception):
         self.status = status
 
 def _request(account, method, url, payload, timeout=30):
+    # caminho SOCKS: requests segura cookies e fala SOCKS de verdade
+    if getattr(account, "session", None) is not None:
+        try:
+            resp = account.session.request(
+                method, url,
+                json=payload if method.upper() != "GET" else None,
+                headers=BASE_HEADERS, timeout=timeout)
+            return resp.status_code, resp.text
+        except Exception as e:
+            return 0, "conexao: %s" % type(e).__name__
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     for k, v in BASE_HEADERS.items():
@@ -255,33 +265,91 @@ def _email_para(username):
     return username + EMAIL_DOMAIN
 
 
-def harvest_one(attempt, proxy=None):
-    account = Account(rand_username(), rand_password(), "", proxy=proxy)
-    account.email = _email_para(account.username)
-    ok, err = register(account)
-    if not ok:
-        return None, "cadastro: " + err
-    ok, err = login(account)
-    if not ok:
-        return None, "login: " + err
-    ok, err, key = create_key(account)
-    if not ok:
-        return None, "key: " + err
-    probe_key = key if key.startswith("sk-") else "sk-" + key
-    status, body = probe_api(probe_key, timeout=25)
-    if status in (401, 403):
-        return None, "key recusada pela API (%s)" % status
-    if status != 200:
-        return None, "API fora do ar (%s)" % status
-    # A key nasce no grupo da propria conta (sem forcar "free"): desde
-    # 15/11/2026 o site recusa "group":"free" com 403 e o grupo forcado
-    # ainda limitava o catalogo a um unico modelo. Grupo fica registrado
-    # como vazio porque agora quem manda e a conta.
-    group = ""
-    return ({"user": account.username, "pass": account.password,
-             "email": account.email, "name": KEY_NAME, "key": probe_key,
-             "group": group, "attempt": attempt, "proxy": proxy or "",
-             "at": time.strftime("%Y-%m-%d %H:%M:%S")}, "")
+def harvest_one(attempt, proxy=None, retries=3):
+    """Farma UMA key. Em falha de CONEXAO (proxy podre, blip) retenta com
+    outro proxy ate `retries` vezes antes de desistir. Só descarta a conta
+    quando a key e de fato recusada (401/403)."""
+    ultimo_erro = "sem tentativa"
+    for rodada in range(max(1, retries)):
+        px = proxy
+        if not px:
+            try:
+                import proxies
+                sorteio = proxies.sortear(1)
+                px = sorteio[0] if sorteio else None
+            except Exception:
+                px = None
+
+        account = Account(rand_username(), rand_password(), "", proxy=px)
+        account.email = _email_para(account.username)
+        ok, err = register(account)
+        if not ok:
+            ultimo_erro = "cadastro: " + err
+            if px and rodada < retries - 1:
+                continue
+            return None, ultimo_erro
+        ok, err = login(account)
+        if not ok:
+            ultimo_erro = "login: " + err
+            if ("429" in err or "conexao" in err.lower()) and rodada < retries - 1:
+                continue
+            return None, ultimo_erro
+        ok, err, key = create_key(account)
+        if not ok:
+            return None, "key: " + err
+
+        probe_key = key if key.startswith("sk-") else "sk-" + key
+        try:
+            import validar
+            v = validar.validar_key(probe_key, proxy=px or "",
+                                    timeout=25, retries=1)
+            if v["ok"]:
+                pass                      # key confirmada
+            elif v["retry"]:
+                ultimo_erro = "probe transient: " + v["motivo"]
+                if rodada < retries - 1:
+                    continue
+                # a key foi criada de verdade; devolve mesmo sem confirmar
+            else:
+                return None, "key recusada: " + v["motivo"]
+        except Exception:
+            status, body = probe_api(probe_key, timeout=25)
+            if status in (401, 403):
+                return None, "key recusada pela API (%s)" % status
+            if status != 200 and rodada < retries - 1:
+                ultimo_erro = "API fora do ar (%s)" % status
+                continue
+
+        return ({"user": account.username, "pass": account.password,
+                 "email": account.email, "name": KEY_NAME, "key": probe_key,
+                 "group": "", "attempt": attempt, "proxy": px or "",
+                 "at": time.strftime("%Y-%m-%d %H:%M:%S")}, "")
+    return None, ultimo_erro
+
+
+def harvest_com_proxies(quantos, on_key=None):
+    """Farm `quantos` keys usando o pool de proxy vivo.
+
+    `on_key(rec)` e chamado a cada key boa para salvar na hora."""
+    try:
+        import proxies
+        proxies.alive()          # aquece o cache de proxy vivo
+    except Exception:
+        pass
+    bons = []
+    erros = []
+    for i in range(quantos):
+        rec, err = harvest_one(i + 1)
+        if rec:
+            bons.append(rec)
+            if on_key is not None:
+                try:
+                    on_key(rec)
+                except Exception:
+                    pass
+        else:
+            erros.append(err)
+    return bons, erros
 
 def modelos_da_conta(api_key, timeout=20, forcar=False):
     """Ids que a PROPRIA conta aceita, lidos de /v1/models.
@@ -412,14 +480,26 @@ def become_api_key(account, token_id, retries=4):
     return None
 
 def probe_api(api_key, model=None, timeout=25):
-    """Validate a key without spending quota.
-
-    /v1/models answers 401 for a bad key and 200 for a good one, and never
-    returns 503 - unlike /chat/completions, which fails with "No available
-    channel" whenever the free pool is busy. The chat call is only the
-    fallback for when /v1/models is unreachable.
-    """
-    req = urllib.request.Request(API_BASE + "/models")
+    """Valida a key contra a base do provider ATIVO (custom/Bike4Mind
+    inclusive). status 0 = falha de conexao (transient), NAO key ruim.
+    Delega o veredito para validar.py quando disponivel."""
+    try:
+        import validar
+        r = validar.validar_key(api_key, timeout=timeout, retries=1)
+        if r["ok"]:
+            return 200, r["motivo"]
+        if r["retry"]:
+            return 0, r["motivo"]
+        return int(r["status"]), r["motivo"]
+    except Exception:
+        pass
+    base = API_BASE
+    try:
+        import providers
+        base = providers.base_url_atual() or API_BASE
+    except Exception:
+        pass
+    req = urllib.request.Request(base.rstrip("/") + "/models")
     req.add_header("Authorization", "Bearer " + api_key)
     req.add_header("Accept", "application/json")
     req.add_header("User-Agent", "Mozilla/5.0")
@@ -427,13 +507,9 @@ def probe_api(api_key, model=None, timeout=25):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")[:200]
     except urllib.error.HTTPError as exc:
-        code = exc.code
-        body = exc.read().decode("utf-8", "replace")
-        if code in (401, 403):
-            return code, body[:200]
-        return code, body[:200]
+        return exc.code, exc.read().decode("utf-8", "replace")[:200]
     except Exception as exc:
-        return 0, repr(exc)
+        return 0, repr(exc)[:200]
 
 def probe_chat(api_key, model=None, timeout=40):
     """Real answered-call test. Slow and quota-hungry, so only for spot checks."""
