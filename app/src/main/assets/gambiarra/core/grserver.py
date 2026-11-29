@@ -108,6 +108,31 @@ def rotation_keys():
         return keyring.rotation() or State.keys
     except Exception:
         return State.keys
+
+
+def _keyless_fallback(payload, model):
+    """Ultima linha: provedores que respondem sem chave (pollinations,
+    llm7, beaver anonimo). Devolve um corpo OpenAI ou None."""
+    try:
+        import keyless
+        texto, prov, usado = keyless.chat(payload.get("messages") or [],
+                                          modelo=payload.get("model") or "")
+        if not texto:
+            return None
+        return {
+            "id": "chatcmpl-" + secrets.token_hex(12),
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": pretty(model) if model else model,
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": texto},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0,
+                      "total_tokens": 0},
+            "_gambiarra_fallback": prov + ":" + usado,
+        }
+    except Exception:
+        return None
 _lock = threading.Lock()
 
 def _json(handler, code, obj):
@@ -445,6 +470,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             used, text = grpool.complete_for(upstream, rotation_keys(), payload)
         except grpool.UpstreamError as e:
+            # rede de vzios: cai para os provedores sem key antes de devolver erro
+            fb = _keyless_fallback(payload, model)
+            if fb is not None:
+                contar(model, "", 0, 0)
+                _json(self, 200, fb)
+                return
             code = e.code if e.status in (429, 401, 403, 503) else "upstream"
             _json(self, e.status if 400 <= e.status < 600 else 502,
                   {"error": {"message": e.message, "type": code, "code": code}})

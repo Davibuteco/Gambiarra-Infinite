@@ -47,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var providerRow: LinearLayout
     private lateinit var presetRow: LinearLayout
     private lateinit var farmInfo: TextView
+    private lateinit var cotaInfo: TextView
     private lateinit var toastRow: TextView
 
     private var running = false
@@ -293,6 +294,33 @@ class MainActivity : AppCompatActivity() {
         farmCard.addView(fc)
         col.addView(farmCard)
 
+        // ---- cota gratis / infinito card
+        val freeCard = card()
+        val frc = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad(18), pad(16), pad(18), pad(18))
+        }
+        frc.addView(title("Cota grátis · infinito", 15f))
+        cotaInfo = label("Sem key: Pollinations · LLM7 · BeaverNet anônimo.", 12f)
+        cotaInfo.setPadding(0, dp(4), 0, dp(8))
+        frc.addView(cotaInfo)
+        frc.addView(bigButton("Cadastrar no BeaverNet", Color.parseColor("#8B5A2B")).apply {
+            setOnClickListener {
+                startActivityForResult(Intent(this@MainActivity,
+                    BeaverActivity::class.java), 42)
+            }
+        })
+        frc.addView(row(
+            smallButton("Testar sem key").apply { setOnClickListener { testarKeyless() } },
+            smallButton("Farm automático").apply { setOnClickListener { farmAuto() } }
+        ))
+        frc.addView(row(
+            smallButton("Trocar key Beaver").apply { setOnClickListener { trocarBeaver() } },
+            smallButton("Ver provedores").apply { setOnClickListener { verProvedores() } }
+        ))
+        freeCard.addView(frc)
+        col.addView(freeCard)
+
         // ---- providers card
         val provCard = card()
         val pc = LinearLayout(this).apply {
@@ -411,6 +439,86 @@ class MainActivity : AppCompatActivity() {
                 toast("Erro: " + j.optString("erro", "?"))
             }
             refreshStatus()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 42 && resultCode == RESULT_OK) {
+            toast("Key do BeaverNet capturada — validando…")
+            pyAsync("beaver_importar_json", baseDir) { out ->
+                val j = JSONObject(out ?: "{}")
+                if (j.optBoolean("ok")) {
+                    toast("BeaverNet conectado. Total: " + j.optInt("total", 0))
+                    verProvedores()
+                } else {
+                    toast("Falha: " + j.optString("erro", "?"))
+                }
+                refreshStatus()
+            }
+        }
+    }
+
+    private fun testarKeyless() {
+        toast("Testando provedores sem key…")
+        cotaInfo.text = "testando…"
+        pyAsync("keyless_testar_json", baseDir) { out ->
+            try {
+                val j = JSONObject(out ?: "{}")
+                val sb = StringBuilder()
+                for (k in j.keys()) {
+                    val v = j.getJSONObject(k)
+                    sb.append(if (v.optBoolean("ok")) "OK " else "FAIL ")
+                    sb.append(k).append('\n')
+                }
+                cotaInfo.text = sb.toString().trimEnd()
+                toast("Teste concluído")
+            } catch (e: Exception) {
+                cotaInfo.text = "erro no teste"
+            }
+        }
+    }
+
+    private fun farmAuto() {
+        toast("Criando key automática (NightRouter)…")
+        pyAsync("farmar_provedor_json", baseDir, "nightrouter", 1) { out ->
+            val j = JSONObject(out ?: "{}")
+            toast(if (j.optBoolean("ok")) "Key criada. Total: " + j.optInt("total", 0)
+            else "Falha: " + j.optString("falhas", "?"))
+            refreshStatus()
+        }
+    }
+
+    private fun trocarBeaver() {
+        val f = java.io.File(filesDir, "dados/beaver_key.txt")
+        if (!f.exists()) {
+            toast("Cadastre no BeaverNet primeiro")
+            return
+        }
+        val key = f.readText().trim()
+        if (key.isEmpty()) {
+            toast("Sem key salva")
+            return
+        }
+        toast("Pedindo key nova ao BeaverNet…")
+        pyAsync("beaver_trocar_json", baseDir, key) { out ->
+            val j = JSONObject(out ?: "{}")
+            toast(if (j.optBoolean("ok")) "Key trocada. Total: " + j.optInt("total", 0)
+            else "Falha: " + j.optString("erro", "?"))
+            refreshStatus()
+        }
+    }
+
+    private fun verProvedores() {
+        toast("Carregando catálogo de cotas…")
+        pyAsync("provedores_cota_json", baseDir) { out ->
+            try {
+                val j = JSONObject(out ?: "{}")
+                val r = j.optJSONObject("resumo") ?: JSONObject()
+                cotaInfo.text = ("Sem key: " + r.optInt("sem_key") +
+                        " · automáticos: " + r.optInt("auto") +
+                        " · WebView: " + r.optInt("manual"))
+            } catch (e: Exception) { }
         }
     }
 

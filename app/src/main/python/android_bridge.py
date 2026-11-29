@@ -395,6 +395,65 @@ def validar_salvas_json(base_dir):
                        "mortas": r["mortas"], "transient": r["transient"]})
 
 
+# ------------------------------------------------------------- cota/rotacao
+def listar_cotas_json(base_dir=""):
+    """Catalogo de provedores com cota gratis (provedores_cota.py)."""
+    import provedores_cota
+    return json.dumps({"provedores": provedores_cota.PROVEDORES,
+                       "auto": provedores_cota.auto_farmaveis()})
+
+
+def farmar_provedor_json(base_dir, provedor, quantos=1):
+    """Cadastra e pega key de um provedor (se houver adapter)."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import farm_auto
+    bons, erros = farm_auto.farmar_lote(provedor, int(quantos))
+    total = _recarregar_keys()
+    log("Farm %s: %d ok, %d falhas (total %d)"
+        % (provedor, len(bons), len(erros), total))
+    return json.dumps({"ok": bool(bons), "criadas": len(bons),
+                       "falhas": erros[:10], "total": total,
+                       "keys": [b["key"] for b in bons]})
+
+
+def rotacao_status_json(base_dir=""):
+    """Estado do pool de rotacao 'infinita' (vivas/mortas por provedor)."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import rotacao_infinita
+    r = rotacao_infinita.construir_de_keyring()
+    if r is None:
+        return json.dumps({"total": 0, "vivas": 0, "por_provedor": {}})
+    return json.dumps(r.resumo())
+
+
+def proxima_key_json(base_dir, provedor=""):
+    """Proxima key viva, com failover de provedor."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import rotacao_infinita
+    r = rotacao_infinita.construir_de_keyring()
+    if r is None:
+        return json.dumps({"ok": False, "erro": "sem keys"})
+    e = r.proxima(provedor=provedor or None)
+    if not e:
+        return json.dumps({"ok": False, "erro": "todas as cotas esgotadas"})
+    return json.dumps({"ok": True, "provedor": e["provedor"],
+                       "key": e["key"]})
+
+
+def marcar_cota_json(base_dir, provedor, key):
+    """Marca a key como sem cota; a rotacao devolve outra na proxima."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import rotacao_infinita
+    r = rotacao_infinita.construir_de_keyring()
+    if r is not None:
+        r.marcar_morta(provedor, key, motivo="cota esgotada")
+    return json.dumps({"ok": True})
+
+
 def adicionar_preset_json(base_dir, nome):
     """Cria um custom provider a partir de um preset (keys depois)."""
     import providers_extra
@@ -410,3 +469,74 @@ def adicionar_preset_json(base_dir, nome):
                            "titulo": reg["titulo"]})
     except Exception as exc:
         return json.dumps({"ok": False, "erro": str(exc)[:120]})
+
+
+# ------------------------------------------------ cota gratis / keyless / beaver
+def provedores_cota_json(base_dir=""):
+    """Catalogo de provedores com cota gratis e como cada um consegue key."""
+    import provedores_cota
+    return json.dumps({"resumo": provedores_cota.resumo(),
+                       "provedores": provedores_cota.PROVEDORES})
+
+
+def keyless_testar_json(base_dir=""):
+    """Testa ao vivo os provedores que respondem sem key."""
+    import keyless
+    return json.dumps(keyless.testar())
+
+
+def keyless_chat_json(base_dir, mensagens_json, modelo=""):
+    """Converse sem key: mensagens_json e um array de mensagens OpenAI."""
+    import keyless
+    try:
+        msgs = json.loads(mensagens_json)
+    except Exception:
+        return json.dumps({"ok": False, "erro": "json invalido"})
+    texto, prov, usado = keyless.chat(msgs, modelo=modelo or "")
+    return json.dumps({"ok": bool(texto), "texto": texto or "",
+                       "provedor": prov, "modelo": usado})
+
+
+def beaver_info_json(base_dir=""):
+    """Estado do BeaverNet: captcha, pow, limites e modelos anonimos."""
+    import beaver
+    return json.dumps({"info": beaver.info(),
+                       "limites": beaver.limites_anonimos(),
+                       "modelos_anonimos": beaver.modelos_anonimos()[:20],
+                       "url_cadastro": beaver.link_cadastro(),
+                       "localstorage_key": beaver.chave_localstorage()})
+
+
+def beaver_importar_json(base_dir):
+    """Le a key que o WebView guardou em dados/beaver_key.txt, valida e salva."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import beaver
+    import farm_auto
+    caminho = os.path.join(base_dir, "dados", "beaver_key.txt")
+    try:
+        with open(caminho, encoding="utf-8") as f:
+            key = f.read().strip()
+    except OSError:
+        return json.dumps({"ok": False, "erro": "key ainda nao capturada"})
+    ok, detalhe = beaver.verificar(key)
+    if not ok:
+        return json.dumps({"ok": False, "erro": detalhe})
+    salvo = farm_auto.salvar_key("beaver", key, "webview", "")
+    total = _recarregar_keys()
+    log("BeaverNet: key importada (%s); total %d" % (salvo, total))
+    return json.dumps({"ok": True, "key": key[:7] + "..." + key[-4:],
+                       "salvo": salvo, "total": total})
+
+
+def beaver_trocar_json(base_dir, key_atual):
+    """Key nova usando a atual (sem captcha, pela API do BeaverNet)."""
+    if _BASE_DIR is None:
+        setup(base_dir)
+    import farm_auto
+    nova, err = farm_auto.trocar_key("beaver", key_atual)
+    if not nova:
+        return json.dumps({"ok": False, "erro": err})
+    farm_auto.salvar_key("beaver", nova, "auto", "")
+    return json.dumps({"ok": True, "key": nova[:7] + "..." + nova[-4:],
+                       "total": _recarregar_keys()})
