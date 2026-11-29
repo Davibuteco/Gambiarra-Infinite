@@ -69,7 +69,7 @@ class BeaverActivity : AppCompatActivity() {
             orientation = android.widget.LinearLayout.VERTICAL
             addView(info)
             addView(web, android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.MATCH_PARENT, 0, 1f))
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         root.addView(holder)
         setContentView(root)
